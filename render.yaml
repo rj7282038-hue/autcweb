@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: live-class-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: BOT_SECRET
+        generateValue: true
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
