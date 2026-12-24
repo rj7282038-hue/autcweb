@@ -1,7 +1,9 @@
 const { sendTelegramAlert } = require('./notifier');
 
 function startTelegramCommandListener(monitor) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const token = String(process.env.TELEGRAM_BOT_TOKEN || '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
   const rawChatIds = String(process.env.TELEGRAM_CHAT_ID || '').trim();
   const allowedChatIds = new Set(
     rawChatIds
@@ -80,7 +82,8 @@ function startTelegramCommandListener(monitor) {
           }
         }
       } catch (err) {
-        console.error('Telegram polling error:', err.message);
+        const detail = err.cause ? `${err.message} (${err.cause.code || err.cause.message})` : err.message;
+        console.error('Telegram polling error:', detail);
         await sleep(5000);
       }
     }

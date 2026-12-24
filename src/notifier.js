@@ -1,5 +1,7 @@
 async function sendTelegramAlert(text, targetChatId) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const token = String(process.env.TELEGRAM_BOT_TOKEN || '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
   const rawChatIds = targetChatId || process.env.TELEGRAM_CHAT_ID || '';
   const chatIds = String(rawChatIds)
     .split(',')
@@ -22,7 +24,8 @@ async function sendTelegramAlert(text, targetChatId) {
         console.error('Telegram alert failed:', res.status, await res.text());
       }
     } catch (err) {
-      console.error('Telegram alert error:', err.message);
+      const detail = err.cause ? `${err.message} (${err.cause.code || err.cause.message})` : err.message;
+      console.error('Telegram alert error:', detail);
     }
   }
 }
