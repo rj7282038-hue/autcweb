@@ -23,6 +23,10 @@ function requireSecret(req, res, next) {
   return next();
 }
 
+app.get('/', (_req, res) => {
+  res.json({ ok: true, service: 'live-class-bot', uptime: process.uptime() });
+});
+
 app.get('/health', (_req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
 });
