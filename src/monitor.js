@@ -26,7 +26,12 @@ class ClassMonitor {
 
   start() {
     if (this.state.isMonitoring) return;
-    const intervalMs = Math.max(15, Number(process.env.POLL_INTERVAL_SECONDS || 60)) * 1000;
+    const rawInterval = process.env.POLL_INTERVAL_SECONDS;
+    if (String(process.env.AUTO_MONITOR || '').toLowerCase() === 'false' || rawInterval === '0') {
+      console.log('Auto background monitoring disabled (on-demand via /liveclas, /lectures, /play).');
+      return;
+    }
+    const intervalMs = Math.max(60, Number(rawInterval || 300)) * 1000;
     this.state.isMonitoring = true;
     this.state.lastError = null;
     this.notifiedExpiry = false;
@@ -69,6 +74,22 @@ class ClassMonitor {
       userAgent:
         session.userAgent ||
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    });
+
+    // Block heavy video chunks (.ts), fonts, and 3rd-party trackers to save Render bandwidth
+    await context.route('**/*', (route) => {
+      const req = route.request();
+      const type = req.resourceType();
+      const url = req.url();
+      if (
+        type === 'font' ||
+        type === 'media' ||
+        /\.(ts|mp4|mp3|woff2?|ttf|otf)(\?|$)/i.test(url) ||
+        /freshchat|clevertap|webengage|razorpay|googletagmanager|google-analytics/i.test(url)
+      ) {
+        return route.abort();
+      }
+      return route.continue();
     });
 
     if (Array.isArray(session.cookies) && session.cookies.length > 0) {
@@ -190,13 +211,26 @@ class ClassMonitor {
       if (scan.isLive) {
         const joinBtn = await findJoinButton(page);
         if (joinBtn) {
+          let resolveAnyStream;
+          const streamPromise = new Promise((r) => {
+            resolveAnyStream = r;
+          });
+          const checkTimer = setInterval(() => {
+            if (capturedStreams.size > 0) {
+              clearInterval(checkTimer);
+              resolveAnyStream();
+            }
+          }, 400);
+
           const popupPromise = context.waitForEvent('page', { timeout: 6000 }).catch(() => null);
           await joinBtn.click({ force: true }).catch(() => {});
           const popupPage = await popupPromise;
           if (popupPage) {
             await popupPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
           }
-          await page.waitForTimeout(7000);
+          await Promise.race([streamPromise, page.waitForTimeout(15000)]);
+          clearInterval(checkTimer);
+          await page.waitForTimeout(1000);
         } else {
           await page.waitForTimeout(4000);
         }
@@ -459,46 +493,49 @@ async function scanPageState(page) {
         }
       }
 
-      // Extract lecture / video / live cards (supports Classplus "On: YYYY/MM/DD" layout)
+      // Extract lecture / video / live cards (supports Classplus "On: YYYY/MM/DD" + "Join Class" layout)
       const lectures = [];
       const seenTitles = new Set();
       if (!isLoginScreen) {
         const dateRegex =
           /(?:On:\s*)?(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+\d{2,4})?|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|today|yesterday)/i;
         const durationRegex = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+        const timeRegex = /^\d{1,2}:\d{2}\s*(?:am|pm)$/i;
 
         // Walk small-to-medium containers that look like individual lecture rows/cards
         const allBlocks = Array.from(document.querySelectorAll('div, li, article'));
         for (const card of allBlocks) {
           const raw = (card.innerText || '').trim();
           if (!raw || raw.length < 8 || raw.length > 350) continue;
-          // Skip parent wrappers that contain multiple "On:" dates
+          if (/have doubts regarding this course|talk to tutor/i.test(raw)) continue;
+
+          // Skip parent wrappers that contain multiple "On:" dates or multiple "Join Class" buttons
           const onMatches = raw.match(/On:\s*\d{4}[/-]\d{1,2}[/-]\d{1,2}/gi);
           if (onMatches && onMatches.length > 1) continue;
+          const joinMatches = raw.match(/\bjoin\s*class\b/gi);
+          if (joinMatches && joinMatches.length > 1) continue;
 
           const hasOnDate = /On:\s*\d{4}[/-]\d{1,2}[/-]\d{1,2}/i.test(raw);
-          const hasLiveTag = /\b(live now|join now|join class|ongoing|watch live)\b/i.test(raw) ||
+          const hasLiveTag =
+            /\b(live now|join now|join class|ongoing|watch live)\b/i.test(raw) ||
             Array.from(card.querySelectorAll('button, a, span')).some((el) =>
               /^(live|join|join now|join class|ongoing)$/i.test((el.innerText || '').trim())
             );
-          const hasPlayAction = Boolean(
-            card.querySelector('button, a, [role="button"], img, svg') &&
-              /\b(watch|play|join|live|by\s+)/i.test(raw)
+
+          if (!hasOnDate && !hasLiveTag) continue;
+
+          const rawLines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+          const lines = rawLines.filter(
+            (l) =>
+              l.length > 2 &&
+              !durationRegex.test(l) &&
+              !timeRegex.test(l) &&
+              !/^by\s+/i.test(l) &&
+              !/^on:\s*/i.test(l) &&
+              !/^(watch|play|join|join now|join class|watch live|live|live now|live class|ongoing)$/i.test(
+                l
+              )
           );
-
-          if (!hasOnDate && !hasLiveTag && !hasPlayAction) continue;
-
-          const lines = raw
-            .split('\n')
-            .map((l) => l.trim())
-            .filter(
-              (l) =>
-                l.length > 2 &&
-                !durationRegex.test(l) &&
-                !/^by\s+/i.test(l) &&
-                !/^on:\s*/i.test(l) &&
-                !/^(watch|play|join|join now|join class|watch live|live|live now|ongoing)$/i.test(l)
-            );
           if (lines.length === 0) continue;
 
           const title = lines[0].slice(0, 120);
@@ -506,15 +543,25 @@ async function scanPageState(page) {
           seenTitles.add(title);
 
           const dateMatch = raw.match(dateRegex);
-          const durationLine = raw.split('\n').map((l) => l.trim()).find((l) => durationRegex.test(l));
+          const timeLine = rawLines.find((l) => timeRegex.test(l));
+          const durationLine = rawLines.find((l) => durationRegex.test(l));
 
           lectures.push({
             title,
-            date: dateMatch ? dateMatch[1] : hasLiveTag ? 'Live Now' : 'Recent',
+            date: dateMatch
+              ? dateMatch[1]
+              : hasLiveTag
+                ? timeLine
+                  ? `Live Now • ${timeLine}`
+                  : 'Live Now'
+                : 'Recent',
             duration: durationLine || '',
             isLive: hasLiveTag,
           });
         }
+
+        // Put live classes at the very top (#1, #2...)
+        lectures.sort((a, b) => Number(b.isLive) - Number(a.isLive));
       }
 
       const contentEl = contentSel ? document.querySelector(contentSel) : document.body;
@@ -537,6 +584,22 @@ async function clickLectureTarget(page, context, lecture) {
   const shortTitle = lecture.title.slice(0, 45);
   const popupPromise = context.waitForEvent('page', { timeout: 6000 }).catch(() => null);
 
+  // If this is a live lecture, click its "Join Class" / "Join" button directly
+  if (lecture.isLive) {
+    const joinBtn = await findJoinButton(page);
+    if (joinBtn) {
+      await joinBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await joinBtn.click({ force: true }).catch(() => {});
+      const popupPage = await popupPromise;
+      const activePage = popupPage || page;
+      if (popupPage) {
+        await popupPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+      }
+      await activePage.waitForTimeout(3000);
+      return true;
+    }
+  }
+
   // Locate the exact lecture title element and its smallest single-lecture card in the DOM
   const coords = await page.evaluate((targetTitle) => {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -552,7 +615,7 @@ async function clickLectureTarget(page, context, lecture) {
 
     titleNode.scrollIntoView({ block: 'center', behavior: 'instant' });
 
-    // Walk up to find the smallest card containing an img/svg and at most one "On:" date
+    // Walk up to find the smallest card containing an img (thumbnail) and at most one "On:" date
     let card = titleNode;
     for (let i = 0; i < 6 && card && card.parentElement; i++) {
       const parent = card.parentElement;
@@ -560,11 +623,11 @@ async function clickLectureTarget(page, context, lecture) {
       const onMatches = parentText.match(/On:\s*\d{4}[/-]\d{1,2}[/-]\d{1,2}/gi) || [];
       if (onMatches.length > 1) break;
       card = parent;
-      if (card.querySelector('img, svg')) break;
+      if (card.querySelector('img')) break;
     }
 
     const titleRect = titleNode.getBoundingClientRect();
-    const thumbEl = card ? card.querySelector('img, svg, video') : null;
+    const thumbEl = card ? card.querySelector('img, video') : null;
     const thumbRect = thumbEl ? thumbEl.getBoundingClientRect() : null;
 
     return {
@@ -652,15 +715,14 @@ async function findJoinButton(page) {
     if ((await el.count()) > 0) return el;
   }
 
-  const candidates = page.locator('button, a, [role="button"]');
-  const count = await candidates.count();
-  for (let i = 0; i < count; i++) {
-    const el = candidates.nth(i);
-    const txt = ((await el.innerText().catch(() => '')) || '').trim();
-    if (/^(join|join now|join class|watch live|join live)$/i.test(txt)) {
-      return el;
-    }
+  // Match Join Class / Join Now / Join on ANY element (span, div, a, button)
+  const textBtn = page
+    .getByText(/^(join class|join now|join live|watch live|join)$/i)
+    .first();
+  if ((await textBtn.count()) > 0) {
+    return textBtn;
   }
+
   return null;
 }
 
